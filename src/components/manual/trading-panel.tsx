@@ -1,0 +1,1236 @@
+import type { ArenaPhase } from "@/types";
+import type { TrenchDetailDto } from "@/types/api";
+
+import {
+  useState,
+  useCallback,
+  useMemo,
+  useEffect,
+  type Dispatch,
+  type InputHTMLAttributes,
+  type ReactNode,
+  type SetStateAction,
+} from "react";
+import { addToast } from "@heroui/toast";
+import clsx from "clsx";
+
+import {
+  useManualDeposit,
+  useManualWithdraw,
+  useManualBuy,
+  useManualSell,
+} from "@/hooks/use-manual-trade";
+import { useUserPnlTimeline } from "@/hooks";
+import { AgentAvatar } from "@/components/arena/agent-avatar";
+import { EvaCard, EvaCardContent } from "@/components/ui/eva-card";
+import { useTurnkeyBalanceStore } from "@/stores/turnkey-balance";
+
+const LAMPORTS_PER_SOL = 1_000_000_000;
+const QUICK_SOL_PRESETS_STORAGE_KEY = "eva-manual-quick-sol-presets";
+const DEFAULT_QUICK_SOL_PRESETS = [0.1, 0.2, 0.5, 1] as const;
+const QUICK_TOKEN_PERCENT_PRESETS_STORAGE_KEY =
+  "eva-manual-quick-token-percent-presets";
+const DEFAULT_QUICK_TOKEN_PERCENT_PRESETS = [25, 50, 75, 100] as const;
+const QUICK_WITHDRAW_PERCENT_PRESETS_STORAGE_KEY =
+  "eva-manual-quick-withdraw-percent-presets";
+/** Mirrors common quick-tap steps: ~10% / 20% / 50% / max slice. */
+const DEFAULT_QUICK_WITHDRAW_PERCENT_PRESETS = [10, 20, 50, 100] as const;
+const MANUAL_TRADE_TIMING_STORAGE_KEY = "eva-manual-trade-timing";
+
+type ManualTradeTimingAction = "deposit" | "withdraw" | "buy" | "sell";
+
+interface ManualTradeTimingEntry {
+  action: ManualTradeTimingAction;
+  amount: string;
+  apiResultAtMs: number;
+  signature: string;
+  submitStartedAtMs: number;
+  submitToApiMs: number;
+}
+
+function readManualTradeTimingEntries(): ManualTradeTimingEntry[] {
+  try {
+    const raw = sessionStorage.getItem(MANUAL_TRADE_TIMING_STORAGE_KEY);
+
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+
+    return Array.isArray(parsed) ? (parsed as ManualTradeTimingEntry[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeManualTradeTimingEntries(entries: ManualTradeTimingEntry[]) {
+  try {
+    sessionStorage.setItem(
+      MANUAL_TRADE_TIMING_STORAGE_KEY,
+      JSON.stringify(entries.slice(-20)),
+    );
+  } catch {
+    /* ignore */
+  }
+}
+
+function logManualTradeTiming(
+  action: ManualTradeTimingAction,
+  performanceStartedAt: number,
+  submitStartedAtMs: number,
+  amount: string | number,
+  signature?: string,
+) {
+  const apiResultAtMs = Date.now();
+  const submitToApiMs = Math.round(performance.now() - performanceStartedAt);
+
+  console.info("[ManualTradeTiming] api-result", {
+    action,
+    elapsedMs: submitToApiMs,
+    signature,
+  });
+
+  if (!signature) return;
+
+  const entries = readManualTradeTimingEntries().filter(
+    (entry) => entry.signature !== signature,
+  );
+
+  writeManualTradeTimingEntries([
+    ...entries,
+    {
+      action,
+      amount: String(amount),
+      apiResultAtMs,
+      signature,
+      submitStartedAtMs,
+      submitToApiMs,
+    },
+  ]);
+}
+
+function loadQuickPresets(
+  storageKey: string,
+  fallback: readonly number[],
+  maxValue?: number,
+): number[] {
+  if (typeof window === "undefined") return [...fallback];
+  try {
+    const raw = localStorage.getItem(storageKey);
+
+    if (!raw) return [...fallback];
+    const parsed = JSON.parse(raw) as unknown;
+
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 4 &&
+      parsed.every(
+        (x) =>
+          typeof x === "number" &&
+          Number.isFinite(x) &&
+          x > 0 &&
+          (maxValue === undefined || x <= maxValue),
+      )
+    ) {
+      return parsed as number[];
+    }
+  } catch {
+    /* ignore */
+  }
+
+  return [...fallback];
+}
+
+function formatPresetLabel(n: number): string {
+  const t = n.toFixed(6).replace(/\.?0+$/, "");
+
+  return t === "" ? "0" : t;
+}
+
+/** Rejects negative input; allows empty / partial decimals while typing. */
+function sanitizeNonNegativeAmountInput(raw: string): string {
+  if (raw === "" || raw === ".") return raw;
+  if (/^-/.test(raw)) return "";
+  const n = parseFloat(raw);
+
+  if (Number.isFinite(n) && n < 0) return "0";
+
+  return raw;
+}
+
+function usePersistedFourPresets(
+  storageKey: string,
+  defaults: readonly number[],
+  options: {
+    maxPresetValue?: number;
+    validate: (nums: number[]) => boolean;
+    invalidDescription: string;
+  },
+) {
+  const { maxPresetValue, validate, invalidDescription } = options;
+  const [presets, setPresets] = useState<number[]>(() => [...defaults]);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState<string[]>(() =>
+    [...defaults].map(formatPresetLabel),
+  );
+
+  useEffect(() => {
+    const loaded = loadQuickPresets(storageKey, defaults, maxPresetValue);
+
+    setPresets(loaded);
+  }, [storageKey, defaults, maxPresetValue]);
+
+  useEffect(() => {
+    if (editing) {
+      setDraft(presets.map(formatPresetLabel));
+    }
+  }, [editing, presets]);
+
+  const startEdit = useCallback(() => setEditing(true), []);
+
+  const confirmEdit = useCallback(() => {
+    const nums = draft.map((s) =>
+      parseFloat(String(s).trim().replace(/,/g, ".")),
+    );
+
+    if (nums.length !== 4 || !validate(nums)) {
+      addToast({
+        title: "Invalid presets",
+        description: invalidDescription,
+        color: "warning",
+      });
+
+      return;
+    }
+    setPresets(nums);
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(nums));
+    } catch {
+      /* ignore */
+    }
+    setEditing(false);
+  }, [draft, invalidDescription, storageKey, validate]);
+
+  return { presets, editing, draft, setDraft, startEdit, confirmEdit };
+}
+
+function usePersistedQuickSolPresets() {
+  return usePersistedFourPresets(
+    QUICK_SOL_PRESETS_STORAGE_KEY,
+    DEFAULT_QUICK_SOL_PRESETS,
+    {
+      validate: (nums) => nums.every((n) => Number.isFinite(n) && n > 0),
+      invalidDescription: "Enter four numbers greater than 0",
+    },
+  );
+}
+
+function usePersistedQuickTokenPercentPresets() {
+  return usePersistedFourPresets(
+    QUICK_TOKEN_PERCENT_PRESETS_STORAGE_KEY,
+    DEFAULT_QUICK_TOKEN_PERCENT_PRESETS,
+    {
+      maxPresetValue: 100,
+      validate: (nums) =>
+        nums.every((n) => Number.isFinite(n) && n > 0 && n <= 100),
+      invalidDescription: "Enter four percentages from 1 to 100",
+    },
+  );
+}
+
+function usePersistedQuickWithdrawPercentPresets() {
+  return usePersistedFourPresets(
+    QUICK_WITHDRAW_PERCENT_PRESETS_STORAGE_KEY,
+    DEFAULT_QUICK_WITHDRAW_PERCENT_PRESETS,
+    {
+      maxPresetValue: 100,
+      validate: (nums) =>
+        nums.every((n) => Number.isFinite(n) && n > 0 && n <= 100),
+      invalidDescription: "Enter four percentages from 1 to 100",
+    },
+  );
+}
+
+function PencilIcon({ className }: { className?: string }) {
+  return (
+    <svg
+      aria-hidden
+      className={className}
+      fill="none"
+      height="16"
+      stroke="currentColor"
+      viewBox="0 0 24 24"
+      width="16"
+    >
+      <path
+        d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        strokeWidth={2}
+      />
+    </svg>
+  );
+}
+
+function CheckIcon({ className }: { className?: string }) {
+  return (
+    <svg
+      aria-hidden
+      className={className}
+      fill="none"
+      height="16"
+      stroke="currentColor"
+      viewBox="0 0 24 24"
+      width="16"
+    >
+      <path
+        d="M5 13l4 4L19 7"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        strokeWidth={2}
+      />
+    </svg>
+  );
+}
+
+type Tone = "green" | "rose";
+
+function PairTabItem({
+  active,
+  id,
+  label,
+  onChange,
+  tone,
+}: {
+  active: string;
+  id: string;
+  label: string;
+  onChange: (id: string) => void;
+  tone: Tone;
+}) {
+  const on = active === id;
+
+  return (
+    <button
+      className={`flex-1 py-2 text-xs font-semibold tracking-wide transition-colors rounded-md ${
+        on
+          ? tone === "green"
+            ? "text-emerald-400 bg-zinc-900/90 shadow-sm ring-1 ring-emerald-500/35"
+            : "text-rose-400 bg-zinc-900/90 shadow-sm ring-1 ring-rose-500/35"
+          : "text-zinc-500 hover:text-zinc-300"
+      }`}
+      type="button"
+      onClick={() => {
+        if (!on) onChange(id);
+      }}
+    >
+      {label}
+    </button>
+  );
+}
+
+function PairTabs({
+  active,
+  leftId,
+  leftLabel,
+  onChange,
+  rightId,
+  rightLabel,
+}: {
+  active: string;
+  leftId: string;
+  leftLabel: string;
+  onChange: (id: string) => void;
+  rightId: string;
+  rightLabel: string;
+}) {
+  return (
+    <div className="flex gap-1 rounded-lg bg-zinc-950/80 p-1 ring-1 ring-zinc-800/80">
+      <PairTabItem
+        active={active}
+        id={leftId}
+        label={leftLabel}
+        onChange={onChange}
+        tone="green"
+      />
+      <PairTabItem
+        active={active}
+        id={rightId}
+        label={rightLabel}
+        onChange={onChange}
+        tone="rose"
+      />
+    </div>
+  );
+}
+
+interface SegmentedSolPresetsProps {
+  disabled: boolean;
+  onPick: (sol: number) => void;
+  presets: number[];
+  editing: boolean;
+  draft: string[];
+  setDraft: Dispatch<SetStateAction<string[]>>;
+  showEditButton: boolean;
+  onStartEdit: () => void;
+  onConfirmEdit: () => void;
+  tone: Tone;
+  /** When true, buttons show as percentages (e.g. 25%). Values passed to onPick are still numeric percents. */
+  percentLabels?: boolean;
+}
+
+function SegmentedSolPresets({
+  disabled,
+  onPick,
+  presets,
+  editing,
+  draft,
+  setDraft,
+  showEditButton,
+  onStartEdit,
+  onConfirmEdit,
+  tone,
+  percentLabels = false,
+}: SegmentedSolPresetsProps) {
+  const displayValues = editing ? draft : presets.map(formatPresetLabel);
+  const hover =
+    tone === "green"
+      ? "hover:bg-emerald-500/10 hover:text-emerald-300"
+      : "hover:bg-rose-500/10 hover:text-rose-300";
+
+  const updateDraft = (i: number, val: string) => {
+    setDraft((prev) => {
+      const next = [...prev];
+
+      next[i] = val;
+
+      return next;
+    });
+  };
+
+  return (
+    <div className="flex w-full border-t border-zinc-700/70">
+      {[0, 1, 2, 3].map((i) => (
+        <div
+          key={i}
+          className={`min-w-0 flex-1 border-r border-zinc-700/70 ${
+            showEditButton ? "" : "last:border-r-0"
+          }`}
+        >
+          {editing && showEditButton ? (
+            <input
+              className="w-full bg-transparent px-1 py-2.5 text-center text-xs font-mono text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:ring-0"
+              inputMode="decimal"
+              value={draft[i] ?? ""}
+              onChange={(e) => updateDraft(i, e.target.value)}
+            />
+          ) : (
+            <button
+              className={`w-full py-2.5 text-xs font-mono text-zinc-400 transition-colors disabled:opacity-40 ${hover}`}
+              disabled={disabled || (editing && !showEditButton)}
+              type="button"
+              onClick={() => {
+                const v = parseFloat(displayValues[i] ?? "0");
+
+                if (Number.isFinite(v) && v > 0) onPick(v);
+              }}
+            >
+              {percentLabels && !editing
+                ? `${displayValues[i]}%`
+                : displayValues[i]}
+            </button>
+          )}
+        </div>
+      ))}
+      {showEditButton && (
+        <div className="shrink-0 w-11 border-l border-zinc-700/70">
+          <button
+            aria-label={
+              editing
+                ? "Confirm preset edits"
+                : percentLabels
+                  ? "Edit quick percent presets"
+                  : "Edit quick amounts"
+            }
+            className={`flex h-full w-full items-center justify-center transition-colors disabled:opacity-40 ${
+              editing
+                ? tone === "green"
+                  ? "text-emerald-400 hover:bg-emerald-500/15"
+                  : "text-rose-400 hover:bg-rose-500/15"
+                : "text-zinc-500 hover:text-zinc-300 hover:bg-zinc-800/80"
+            }`}
+            disabled={disabled && !editing}
+            type="button"
+            onClick={() => (editing ? onConfirmEdit() : onStartEdit())}
+          >
+            {editing ? (
+              <CheckIcon className="h-4 w-4" />
+            ) : (
+              <PencilIcon className="h-4 w-4" />
+            )}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface SegmentedTokenPresetsProps extends SegmentedSolPresetsProps {
+  /** When true, preset buttons show as percentages (e.g. 25%). */
+  percentLabels?: boolean;
+}
+
+function SegmentedTokenPresets({
+  disabled,
+  onPick,
+  presets,
+  editing,
+  draft,
+  setDraft,
+  showEditButton,
+  onStartEdit,
+  onConfirmEdit,
+  tone,
+  percentLabels = false,
+}: SegmentedTokenPresetsProps) {
+  const displayValues = editing ? draft : presets.map(formatPresetLabel);
+  const hover =
+    tone === "green"
+      ? "hover:bg-emerald-500/10 hover:text-emerald-300"
+      : "hover:bg-rose-500/10 hover:text-rose-300";
+
+  const updateDraft = (i: number, val: string) => {
+    setDraft((prev) => {
+      const next = [...prev];
+
+      next[i] = val;
+
+      return next;
+    });
+  };
+
+  return (
+    <div className="flex w-full border-t border-zinc-700/70">
+      {[0, 1, 2, 3].map((i) => (
+        <div key={i} className="min-w-0 flex-1 border-r border-zinc-700/70">
+          {editing && showEditButton ? (
+            <input
+              className="w-full bg-transparent px-1 py-2.5 text-center text-xs font-mono text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:ring-0"
+              inputMode="decimal"
+              value={draft[i] ?? ""}
+              onChange={(e) => updateDraft(i, e.target.value)}
+            />
+          ) : (
+            <button
+              className={`w-full py-2.5 text-xs font-mono text-zinc-400 transition-colors disabled:opacity-40 ${hover}`}
+              disabled={disabled || (editing && !showEditButton)}
+              type="button"
+              onClick={() => {
+                const v = parseFloat(displayValues[i] ?? "0");
+
+                if (Number.isFinite(v) && v > 0) onPick(v);
+              }}
+            >
+              {percentLabels && !editing
+                ? `${displayValues[i]}%`
+                : displayValues[i]}
+            </button>
+          )}
+        </div>
+      ))}
+      {showEditButton && (
+        <div className="shrink-0 w-11 border-l border-zinc-700/70">
+          <button
+            aria-label={
+              editing ? "Confirm preset edits" : "Edit quick percent presets"
+            }
+            className={`flex h-full w-full items-center justify-center transition-colors disabled:opacity-40 ${
+              editing
+                ? tone === "green"
+                  ? "text-emerald-400 hover:bg-emerald-500/15"
+                  : "text-rose-400 hover:bg-rose-500/15"
+                : "text-zinc-500 hover:text-zinc-300 hover:bg-zinc-800/80"
+            }`}
+            disabled={disabled && !editing}
+            type="button"
+            onClick={() => (editing ? onConfirmEdit() : onStartEdit())}
+          >
+            {editing ? (
+              <CheckIcon className="h-4 w-4" />
+            ) : (
+              <PencilIcon className="h-4 w-4" />
+            )}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AmountShell({
+  children,
+  disabled,
+  inputProps,
+  trailing,
+}: {
+  children: ReactNode;
+  disabled?: boolean;
+  inputProps: InputHTMLAttributes<HTMLInputElement>;
+  trailing: ReactNode;
+}) {
+  const { className: inputClassName, ...restInput } = inputProps;
+
+  return (
+    <div className="overflow-hidden rounded-xl border border-zinc-700/70 bg-zinc-950/85 ring-1 ring-black/20">
+      <div className="flex min-h-[48px] items-center gap-2 px-3 py-2.5">
+        <input
+          className={clsx(
+            "min-w-0 flex-1 bg-transparent text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none disabled:opacity-50",
+            inputClassName,
+          )}
+          disabled={disabled}
+          {...restInput}
+        />
+        <span className="shrink-0 text-xs font-medium tabular-nums text-zinc-500">
+          {trailing}
+        </span>
+      </div>
+      {children}
+    </div>
+  );
+}
+
+function formatSol(lamports: string | number): string {
+  const n = typeof lamports === "string" ? parseInt(lamports) : lamports;
+
+  if (isNaN(n)) return "0.0000";
+
+  return (n / LAMPORTS_PER_SOL).toFixed(4);
+}
+
+function formatToken(raw: string | number): string {
+  const n = typeof raw === "string" ? parseInt(raw) : raw;
+
+  if (isNaN(n)) return "0.00";
+  const abs = Math.abs(n / 1_000_000);
+
+  if (abs >= 1_000_000) return (n / 1_000_000 / 1_000_000).toFixed(2) + "M";
+  if (abs >= 1_000) return (n / 1_000_000 / 1_000).toFixed(2) + "K";
+
+  return (n / 1_000_000).toFixed(2);
+}
+
+function formatTokenPercent(raw: string | number): string {
+  const n = typeof raw === "string" ? parseInt(raw) : raw;
+
+  if (isNaN(n)) return "0.00";
+
+  return ((n / 1_000_000 / 1_000_000_000) * 100).toFixed(2);
+}
+
+/** Human-readable token amount (6 decimals on-chain). */
+function tokenHumanFromRaw(raw: string): number {
+  const n = parseInt(raw, 10);
+
+  if (!Number.isFinite(n) || n < 0) return 0;
+
+  return n / 1_000_000;
+}
+
+/** Align with `trenchToArenaRound` / slot-based phase (not lagging `trench.status`). */
+function arenaPhaseToPanelPhase(
+  p: ArenaPhase,
+): "bidding" | "trading" | "settlement" {
+  if (p === "betting") return "bidding";
+  if (p === "trading") return "trading";
+
+  return "settlement";
+}
+
+interface ManualTradingPanelProps {
+  trenchData?: TrenchDetailDto | null;
+  /** User's deposited SOL in trench (lamports string); max withdraw during bidding */
+  biddingDepositedSol?: string | null;
+  /**
+   * Phase from the same source as the main arena panel (`currentSlot` + block math when available).
+   * Without this, the panel follows `trenchData.status` only and lags behind at phase boundaries.
+   */
+  arenaPhase?: ArenaPhase;
+  /** Primary agent / avatar — same header pattern as Agent mode `AgentDashboardCard`. */
+  agentName?: string;
+  agentAvatar?: string | null;
+}
+
+export function ManualTradingPanel({
+  trenchData,
+  biddingDepositedSol = null,
+  arenaPhase,
+  agentName,
+  agentAvatar,
+}: ManualTradingPanelProps) {
+  const { balance: turnkeyBalance } = useTurnkeyBalanceStore();
+
+  const deposit = useManualDeposit();
+  const withdraw = useManualWithdraw();
+  const buy = useManualBuy();
+  const sell = useManualSell();
+
+  const quickPresets = usePersistedQuickSolPresets();
+  const quickTokenPercentPresets = usePersistedQuickTokenPercentPresets();
+  const withdrawPercentPresets = usePersistedQuickWithdrawPercentPresets();
+
+  const [amount, setAmount] = useState("");
+  const [depositAmount, setDepositAmount] = useState("");
+  const [withdrawAmount, setWithdrawAmount] = useState("");
+  const [biddingTab, setBiddingTab] = useState<"deposit" | "withdraw">(
+    "deposit",
+  );
+  const [tradeTab, setTradeTab] = useState<"buy" | "sell">("buy");
+  const [sellTokenAmount, setSellTokenAmount] = useState("");
+
+  const phase = useMemo(() => {
+    if (!trenchData) return "bidding";
+    if (arenaPhase !== undefined) {
+      return arenaPhaseToPanelPhase(arenaPhase);
+    }
+    if (trenchData.status === "BIDDING") return "bidding";
+    if (trenchData.status === "TRADING") return "trading";
+
+    return "settlement";
+  }, [trenchData, arenaPhase]);
+
+  const isBidding = phase === "bidding";
+  const isTrading = phase === "trading";
+  const isSettlement = phase === "settlement";
+  const isSubmitting =
+    deposit.isPending || withdraw.isPending || buy.isPending || sell.isPending;
+
+  const availableSol = turnkeyBalance;
+
+  const { data: pnlTimeline } = useUserPnlTimeline();
+
+  const tokenBalance = trenchData?.tokenBalance ?? "0";
+  const tokenSymbol = trenchData?.tokenSymbol ?? "TOKEN";
+  const trenchMarketUnit = useMemo(() => {
+    const id = trenchData?.trenchId?.trim();
+
+    if (!id) return "eva-?";
+    const lower = id.toLowerCase();
+
+    if (lower.startsWith("eva-")) return lower;
+
+    return `eva-${lower}`;
+  }, [trenchData?.trenchId]);
+  const tokenBalanceHuman = useMemo(
+    () => tokenHumanFromRaw(tokenBalance),
+    [tokenBalance],
+  );
+  const roundPnlRaw = trenchData?.pnlSol ?? "0";
+  const roundPnl = parseInt(roundPnlRaw) / LAMPORTS_PER_SOL;
+
+  const totalPnl = useMemo(() => {
+    if (!pnlTimeline?.timeline?.length) return 0;
+    const last = pnlTimeline.timeline[pnlTimeline.timeline.length - 1];
+
+    return parseInt(last.pnl) / LAMPORTS_PER_SOL;
+  }, [pnlTimeline]);
+
+  const maxWithdrawSol = useMemo(() => {
+    if (!biddingDepositedSol) return 0;
+    const lamports = parseFloat(biddingDepositedSol);
+
+    if (!Number.isFinite(lamports) || lamports < 0) return 0;
+
+    return lamports / LAMPORTS_PER_SOL;
+  }, [biddingDepositedSol]);
+
+  const handleDeposit = useCallback(async () => {
+    const val = parseFloat(depositAmount);
+
+    if (isNaN(val) || val <= 0) return;
+    const startedAt = performance.now();
+    const submitStartedAtMs = Date.now();
+    console.info("[ManualTradeTiming] submit", { action: "deposit", amount: val });
+    try {
+      const result = await deposit.mutateAsync(val);
+      logManualTradeTiming(
+        "deposit",
+        startedAt,
+        submitStartedAtMs,
+        val,
+        result.signature,
+      );
+
+      if (result.success) {
+        addToast({
+          title: "Deposit successful",
+          description: `Deposited ${val} SOL`,
+          color: "success",
+        });
+        setDepositAmount("");
+      }
+    } catch (err: any) {
+      addToast({
+        title: "Deposit failed",
+        description: err?.message || "Unknown error",
+        color: "danger",
+      });
+    }
+  }, [depositAmount, deposit]);
+
+  const handleWithdraw = useCallback(async () => {
+    const val = parseFloat(withdrawAmount);
+
+    if (isNaN(val) || val <= 0) return;
+    const capped = maxWithdrawSol > 0 ? Math.min(val, maxWithdrawSol) : val;
+    const startedAt = performance.now();
+    const submitStartedAtMs = Date.now();
+    console.info("[ManualTradeTiming] submit", { action: "withdraw", amount: capped });
+
+    try {
+      const result = await withdraw.mutateAsync(capped);
+      logManualTradeTiming(
+        "withdraw",
+        startedAt,
+        submitStartedAtMs,
+        capped,
+        result.signature,
+      );
+
+      if (result.success) {
+        addToast({
+          title: "Withdraw successful",
+          description: `Withdrew ${capped} SOL`,
+          color: "success",
+        });
+        setWithdrawAmount("");
+      }
+    } catch (err: any) {
+      addToast({
+        title: "Withdraw failed",
+        description: err?.message || "Unknown error",
+        color: "danger",
+      });
+    }
+  }, [withdrawAmount, withdraw, maxWithdrawSol]);
+
+  const handleBuy = useCallback(async () => {
+    const val = parseFloat(amount);
+
+    if (isNaN(val) || val <= 0) return;
+    const startedAt = performance.now();
+    const submitStartedAtMs = Date.now();
+    console.info("[ManualTradeTiming] submit", {
+      action: "buy",
+      amount: val,
+    });
+    try {
+      const result = await buy.mutateAsync(val);
+      logManualTradeTiming(
+        "buy",
+        startedAt,
+        submitStartedAtMs,
+        val,
+        result.signature,
+      );
+
+      if (result.success) {
+        addToast({
+          title: "Buy successful",
+          description: `Spent ${val} SOL on tokens`,
+          color: "success",
+        });
+        setAmount("");
+      }
+    } catch (err: any) {
+      addToast({
+        title: "Buy failed",
+        description: err?.message || "Unknown error",
+        color: "danger",
+      });
+    }
+  }, [amount, buy]);
+
+  const runSell = useCallback(
+    async (sellArg: string, labelForToast: string) => {
+      const startedAt = performance.now();
+      const submitStartedAtMs = Date.now();
+      console.info("[ManualTradeTiming] submit", {
+        action: "sell",
+        amount: sellArg,
+      });
+      try {
+        const result = await sell.mutateAsync(sellArg);
+        logManualTradeTiming(
+          "sell",
+          startedAt,
+          submitStartedAtMs,
+          sellArg,
+          result.signature,
+        );
+
+        if (result.success) {
+          addToast({
+            title: "Sell successful",
+            description: `Sold ${labelForToast} ${trenchMarketUnit}`,
+            color: "success",
+          });
+          setSellTokenAmount("");
+        }
+      } catch (err: any) {
+        addToast({
+          title: "Sell failed",
+          description: err?.message || "Unknown error",
+          color: "danger",
+        });
+      }
+    },
+    [sell, trenchMarketUnit],
+  );
+
+  const handleSellSubmit = useCallback(async () => {
+    const v = parseFloat(sellTokenAmount.trim());
+
+    if (!Number.isFinite(v) || v <= 0) return;
+    const capped = tokenBalanceHuman > 0 ? Math.min(v, tokenBalanceHuman) : v;
+
+    await runSell(String(capped), formatPresetLabel(capped));
+  }, [sellTokenAmount, runSell, tokenBalanceHuman]);
+
+  const hasToken = parseInt(tokenBalance, 10) > 0;
+
+  const sellAmountSubmittable = useMemo(() => {
+    const v = parseFloat(sellTokenAmount.trim());
+
+    return Number.isFinite(v) && v > 0;
+  }, [sellTokenAmount]);
+
+  return (
+    <EvaCard>
+      <EvaCardContent className="space-y-4 p-4">
+        <div className="flex items-center justify-between gap-3">
+          {agentName ? (
+            <div className="flex min-w-0 flex-1 items-center gap-3">
+              <AgentAvatar
+                avatar={agentAvatar}
+                className="h-11 w-11"
+                name={agentName}
+              />
+              <span className="truncate text-base font-bold tracking-wide text-eva-text">
+                {agentName}
+              </span>
+            </div>
+          ) : (
+            <span className="text-xs font-mono text-eva-text-dim uppercase tracking-wider">
+              Manual Trading
+            </span>
+          )}
+          <span className="shrink-0 rounded px-2 py-0.5 font-mono text-[10px] text-eva-primary bg-eva-primary/20">
+            {phase.toUpperCase()}
+          </span>
+        </div>
+
+        <div className="rounded-lg border border-eva-border bg-eva-dark/50 p-3">
+          <div className="mb-3 flex items-center justify-between border-b border-eva-border/50 pb-3">
+            <div className="flex items-center gap-1">
+              <span className="font-mono text-lg font-semibold text-eva-text">
+                {formatToken(tokenBalance)}
+              </span>
+              <span className="text-[10px] uppercase text-eva-text-dim">
+                {tokenSymbol}
+              </span>
+              <span className="ml-1 font-mono text-xs text-purple-400">
+                ({formatTokenPercent(tokenBalance)}%)
+              </span>
+            </div>
+            <div className="flex items-center gap-1">
+              <span className="font-mono text-lg font-semibold text-eva-text">
+                {availableSol.toFixed(4)}
+              </span>
+              <span className="text-[10px] uppercase text-eva-text-dim">
+                SOL
+              </span>
+            </div>
+          </div>
+          <div className="flex items-center justify-between">
+            <div>
+              <div className="mb-1 text-[10px] uppercase tracking-wider text-eva-text-dim">
+                Total PNL
+              </div>
+              <div
+                className={`font-mono text-xl font-semibold ${
+                  totalPnl >= 0 ? "text-eva-primary" : "text-eva-danger"
+                }`}
+              >
+                {totalPnl >= 0 ? "+" : ""}
+                {totalPnl.toFixed(4)} SOL
+              </div>
+            </div>
+            <div>
+              <div className="mb-1 text-right text-[10px] uppercase tracking-wider text-eva-text-dim">
+                Round PNL
+              </div>
+              <div
+                className={`text-right font-mono text-xl font-semibold ${
+                  roundPnl >= 0 ? "text-eva-primary" : "text-eva-danger"
+                }`}
+              >
+                {roundPnl >= 0 ? "+" : ""}
+                {roundPnl.toFixed(4)} SOL
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div className="border-t border-eva-border/30" />
+
+        {isSettlement && (
+          <div className="py-6 text-center">
+            <p className="font-mono text-xs text-eva-text-dim">
+              ROUND SETTLING
+            </p>
+            <p className="mt-1 text-[10px] text-eva-text-dim">
+              Trading is disabled during settlement
+            </p>
+          </div>
+        )}
+
+        {isBidding && (
+          <div className="space-y-3">
+            <PairTabs
+              active={biddingTab}
+              leftId="deposit"
+              leftLabel="DEPOSIT"
+              rightId="withdraw"
+              rightLabel="WITHDRAW"
+              onChange={(id) => setBiddingTab(id as "deposit" | "withdraw")}
+            />
+
+            <div className="flex justify-end text-[11px] text-zinc-500">
+              <span>
+                Balance:{" "}
+                <span className="font-mono text-zinc-300">
+                  {biddingTab === "deposit"
+                    ? `${availableSol.toFixed(4)} SOL`
+                    : `${maxWithdrawSol.toFixed(4)} SOL`}
+                </span>
+              </span>
+            </div>
+
+            {biddingTab === "deposit" && (
+              <>
+                <AmountShell
+                  disabled={isSubmitting}
+                  inputProps={{
+                    min: 0,
+                    placeholder: "Amount",
+                    type: "number",
+                    value: depositAmount,
+                    onChange: (e) =>
+                      setDepositAmount(
+                        sanitizeNonNegativeAmountInput(e.target.value),
+                      ),
+                  }}
+                  trailing="SOL"
+                >
+                  <SegmentedSolPresets
+                    showEditButton
+                    disabled={isSubmitting}
+                    draft={quickPresets.draft}
+                    editing={quickPresets.editing}
+                    presets={quickPresets.presets}
+                    setDraft={quickPresets.setDraft}
+                    tone="green"
+                    onConfirmEdit={quickPresets.confirmEdit}
+                    onPick={(sol) => setDepositAmount(sol.toFixed(4))}
+                    onStartEdit={quickPresets.startEdit}
+                  />
+                </AmountShell>
+
+                <button
+                  className="w-full rounded-xl bg-emerald-600 py-3.5 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-45"
+                  disabled={
+                    isSubmitting ||
+                    !depositAmount ||
+                    parseFloat(depositAmount) <= 0
+                  }
+                  type="button"
+                  onClick={handleDeposit}
+                >
+                  {deposit.isPending ? "…" : "DEPOSIT"}
+                </button>
+              </>
+            )}
+
+            {biddingTab === "withdraw" && (
+              <>
+                <AmountShell
+                  disabled={isSubmitting}
+                  inputProps={{
+                    max: maxWithdrawSol > 0 ? maxWithdrawSol : undefined,
+                    min: 0,
+                    placeholder: "Amount",
+                    type: "number",
+                    value: withdrawAmount,
+                    onChange: (e) =>
+                      setWithdrawAmount(
+                        sanitizeNonNegativeAmountInput(e.target.value),
+                      ),
+                  }}
+                  trailing="SOL"
+                >
+                  <SegmentedSolPresets
+                    percentLabels
+                    showEditButton
+                    disabled={isSubmitting}
+                    draft={withdrawPercentPresets.draft}
+                    editing={withdrawPercentPresets.editing}
+                    presets={withdrawPercentPresets.presets}
+                    setDraft={withdrawPercentPresets.setDraft}
+                    tone="rose"
+                    onConfirmEdit={withdrawPercentPresets.confirmEdit}
+                    onPick={(pct) => {
+                      if (maxWithdrawSol <= 0) return;
+                      const sol = maxWithdrawSol * (pct / 100);
+
+                      setWithdrawAmount(
+                        Math.min(sol, maxWithdrawSol).toFixed(4),
+                      );
+                    }}
+                    onStartEdit={withdrawPercentPresets.startEdit}
+                  />
+                </AmountShell>
+
+                <button
+                  className="w-full rounded-xl bg-rose-600 py-3.5 text-sm font-semibold text-white transition-colors hover:bg-rose-500 disabled:cursor-not-allowed disabled:opacity-45"
+                  disabled={
+                    isSubmitting ||
+                    !withdrawAmount ||
+                    parseFloat(withdrawAmount) <= 0 ||
+                    maxWithdrawSol <= 0
+                  }
+                  type="button"
+                  onClick={handleWithdraw}
+                >
+                  {withdraw.isPending ? "…" : "WITHDRAW"}
+                </button>
+              </>
+            )}
+          </div>
+        )}
+
+        {isTrading && (
+          <div className="space-y-3">
+            <PairTabs
+              active={tradeTab}
+              leftId="buy"
+              leftLabel="BUY"
+              rightId="sell"
+              rightLabel="SELL"
+              onChange={(id) => setTradeTab(id as "buy" | "sell")}
+            />
+
+            <div className="flex justify-end text-[11px] text-zinc-500">
+              <span>
+                Balance:{" "}
+                <span className="font-mono text-zinc-300">
+                  {tradeTab === "buy"
+                    ? `${availableSol.toFixed(4)} SOL`
+                    : `${formatToken(tokenBalance)} ${tokenSymbol}`}
+                </span>
+              </span>
+            </div>
+
+            {tradeTab === "buy" && (
+              <>
+                <AmountShell
+                  disabled={isSubmitting}
+                  inputProps={{
+                    min: 0,
+                    placeholder: "Amount",
+                    type: "number",
+                    value: amount,
+                    onChange: (e) =>
+                      setAmount(sanitizeNonNegativeAmountInput(e.target.value)),
+                  }}
+                  trailing="SOL"
+                >
+                  <SegmentedSolPresets
+                    showEditButton
+                    disabled={isSubmitting}
+                    draft={quickPresets.draft}
+                    editing={quickPresets.editing}
+                    presets={quickPresets.presets}
+                    setDraft={quickPresets.setDraft}
+                    tone="green"
+                    onConfirmEdit={quickPresets.confirmEdit}
+                    onPick={(sol) => setAmount(sol.toFixed(4))}
+                    onStartEdit={quickPresets.startEdit}
+                  />
+                </AmountShell>
+
+                <button
+                  className="w-full rounded-xl bg-emerald-600 py-3.5 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-45"
+                  disabled={isSubmitting || !amount || parseFloat(amount) <= 0}
+                  type="button"
+                  onClick={handleBuy}
+                >
+                  {buy.isPending ? "…" : "BUY"}
+                </button>
+              </>
+            )}
+
+            {tradeTab === "sell" && (
+              <>
+                <AmountShell
+                  disabled={isSubmitting}
+                  inputProps={{
+                    max:
+                      tokenBalanceHuman > 0 ? tokenBalanceHuman : undefined,
+                    min: 0,
+                    placeholder: "Amount",
+                    type: "number",
+                    value: sellTokenAmount,
+                    onChange: (e) =>
+                      setSellTokenAmount(
+                        sanitizeNonNegativeAmountInput(e.target.value),
+                      ),
+                  }}
+                  trailing={trenchMarketUnit}
+                >
+                  <SegmentedTokenPresets
+                    percentLabels
+                    showEditButton
+                    disabled={isSubmitting || !hasToken}
+                    draft={quickTokenPercentPresets.draft}
+                    editing={quickTokenPercentPresets.editing}
+                    presets={quickTokenPercentPresets.presets}
+                    setDraft={quickTokenPercentPresets.setDraft}
+                    tone="rose"
+                    onConfirmEdit={quickTokenPercentPresets.confirmEdit}
+                    onPick={(pct) => {
+                      if (tokenBalanceHuman <= 0) return;
+                      const qty = tokenBalanceHuman * (pct / 100);
+
+                      setSellTokenAmount(
+                        formatPresetLabel(Math.min(qty, tokenBalanceHuman)),
+                      );
+                    }}
+                    onStartEdit={quickTokenPercentPresets.startEdit}
+                  />
+                </AmountShell>
+
+                <button
+                  className="w-full rounded-xl bg-rose-600 py-3.5 text-sm font-semibold text-white transition-colors hover:bg-rose-500 disabled:cursor-not-allowed disabled:opacity-45"
+                  disabled={isSubmitting || !hasToken || !sellAmountSubmittable}
+                  type="button"
+                  onClick={handleSellSubmit}
+                >
+                  {sell.isPending ? "…" : "SELL"}
+                </button>
+              </>
+            )}
+          </div>
+        )}
+      </EvaCardContent>
+    </EvaCard>
+  );
+}
